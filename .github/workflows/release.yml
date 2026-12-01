@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-deb:
+    name: Build Debian package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi python3-gi-cairo \
+            gir1.2-gtk-4.0 gir1.2-adw-1 \
+            dpkg-dev
+
+      - name: Run unit tests
+        env:
+          PYTHONPATH: linux/src
+        run: python3 -m unittest discover -s linux/tests -v
+
+      - name: Build .deb
+        run: ./linux/package/deb/build.sh --output dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  build-rpm:
+    name: Build RPM package
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - name: Install RPM build tools
+        run: dnf install -y git tar gzip rpm-build
+
+      - uses: actions/checkout@v4
+
+      - name: Build .rpm
+        run: ./linux/package/rpm/build.sh --output dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS DMG
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build DevNet.dmg
+        run: |
+          ./release.sh
+          mkdir -p dist
+          cp build/DevNet-*.dmg dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dmg
+          path: dist/*.dmg
+          if-no-files-found: ignore
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-deb, build-rpm, build-macos]
+    if: always() && needs.build-deb.result == 'success' && needs.build-rpm.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            TAG="v$(sed -n 's/^__version__ = "\(.*\)"/\1/p' linux/src/devnet/__init__.py)"
+          fi
+          ASSETS=$(find artifacts -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.dmg' \) | sort)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $ASSETS --clobber
+          else
+            gh release create "$TAG" $ASSETS \
+              --title "DevNet ${TAG#v}" \
+              --generate-notes
+          fi

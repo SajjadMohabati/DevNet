@@ -16,6 +16,7 @@ from ..shell import background, on_main
 from ..shortcut import DEFAULT_ACCELERATOR, ShortcutManager, launch_command
 from ..speed import SpeedStore
 from ..storage import Settings
+from ..updater import UpdateStore
 from .dns_view import DNSView
 from .projects_view import ProjectsView
 from .routes_view import RoutesView
@@ -57,6 +58,7 @@ class MainWindow(Adw.ApplicationWindow):
         dns: DNSStore,
         net: NetStore,
         speed: SpeedStore,
+        updater: Optional[UpdateStore] = None,
     ) -> None:
         super().__init__(application=app)
         self.app = app
@@ -66,6 +68,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.dns = dns
         self.net = net
         self.speed = speed
+        self.updater = updater
         self.shortcuts = ShortcutManager()
 
         self.set_title(app_info.APP_NAME)
@@ -111,6 +114,8 @@ class MainWindow(Adw.ApplicationWindow):
             net.subscribe(self._schedule_render),
             speed.subscribe(self._schedule_render),
         ]
+        if updater is not None:
+            self._unsubscribe.append(updater.subscribe(self._schedule_render))
         self.connect("close-request", self._on_close)
         self.connect("show", self._on_show)
         self.connect("hide", self._on_hide)
@@ -271,6 +276,30 @@ class MainWindow(Adw.ApplicationWindow):
         autostart_row.append(self._autostart)
         footer.append(autostart_row)
 
+        # Updates row: Check for Updates / Update to vX.Y.Z
+        self._update_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._update_button = Gtk.Button()
+        self._update_button.add_css_class("flat")
+        self._update_button.set_halign(Gtk.Align.FILL)
+        update_content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._update_icon = Gtk.Image.new_from_icon_name("devnet-refresh-symbolic")
+        self._update_spinner = Gtk.Spinner()
+        self._update_spinner.set_visible(False)
+        self._update_label = label("Check for Updates")
+        self._update_label.set_hexpand(True)
+        update_content.append(self._update_icon)
+        update_content.append(self._update_spinner)
+        update_content.append(self._update_label)
+        self._update_button.set_child(update_content)
+        self._update_button.connect("clicked", self._on_update_clicked)
+        self._update_box.append(self._update_button)
+
+        self._update_progress = Gtk.ProgressBar()
+        self._update_progress.add_css_class("devn-progress")
+        self._update_progress.set_visible(False)
+        self._update_box.append(self._update_progress)
+        footer.append(self._update_box)
+
         self._footer_error = label("", "devn-error")
         self._footer_error.set_wrap(True)
         self._footer_error.set_visible(False)
@@ -321,6 +350,8 @@ class MainWindow(Adw.ApplicationWindow):
             box.append(widget)
 
         item("Open Panel", "devnet-window-symbolic", lambda: self.app.toggle_panel())
+        if self.updater is not None:
+            item("Check for Updates", "devnet-refresh-symbolic", lambda: self.updater.check(manual=True))
         item("About DevNet", "devnet-info-symbolic", self._show_about)
         box.append(Gtk.Separator())
         item("Quit DevNet", "devnet-quit-symbolic", lambda: self.app.quit())
@@ -387,6 +418,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._subtitle.set_visible(bool(view.subtitle))
 
     def _schedule_render(self) -> None:
+        if not self.get_visible():
+            return
         if self._render_source is not None:
             return
         self._render_source = GLib.idle_add(self._render)
@@ -397,6 +430,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._sync_header()
         self._sync_errors()
         self._sync_passwordless()
+        self._sync_update()
         return False
 
     # ---------------------------------------------------------------- sidebar
@@ -450,7 +484,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._banner_label.set_text(message)
         self._banner.set_reveal_child(bool(message))
 
-    def _dismiss_errors(self) -> None:
+    def _dismiss_errors(self, _button: Optional[Gtk.Button] = None) -> None:
         self.routes.error = None
         self.dns.error = None
         self._sync_errors()
@@ -465,8 +499,59 @@ class MainWindow(Adw.ApplicationWindow):
             "Enabling…" if self._passwordless_busy else "Enable Passwordless Mode…"
         )
 
+    def _sync_update(self) -> None:
+        if self.updater is None:
+            self._update_box.set_visible(False)
+            return
+        self._update_box.set_visible(True)
+        u = self.updater
+        self._update_button.set_sensitive(not u.busy)
+        self._update_spinner.set_visible(u.busy)
+        self._update_icon.set_visible(not u.busy)
+        if u.busy:
+            self._update_spinner.start()
+        else:
+            self._update_spinner.stop()
+
+        self._update_button.remove_css_class("suggested-action")
+        self._update_button.add_css_class("flat")
+
+        if u.state == "checking":
+            self._update_label.set_text("Checking for updates…")
+            self._update_progress.set_visible(False)
+        elif u.state in {"downloading", "installing"}:
+            self._update_label.set_text(u.status_text or "Updating…")
+            self._update_progress.set_visible(True)
+            self._update_progress.set_fraction(u.progress)
+        elif u.available and u.latest is not None:
+            self._update_button.remove_css_class("flat")
+            self._update_button.add_css_class("suggested-action")
+            self._update_icon.set_from_icon_name("devnet-down-symbolic")
+            self._update_label.set_text(f"Update to v{u.latest.version}")
+            self._update_progress.set_visible(False)
+        elif u.state == "up_to_date":
+            self._update_icon.set_from_icon_name("devnet-check-symbolic")
+            self._update_label.set_text("Up to date")
+            self._update_progress.set_visible(False)
+        else:
+            self._update_icon.set_from_icon_name("devnet-refresh-symbolic")
+            self._update_label.set_text("Check for Updates")
+            self._update_progress.set_visible(False)
+
+        if u.error:
+            self._footer_error.set_text(u.error)
+            self._footer_error.set_visible(True)
+
+    def _on_update_clicked(self, _button: Optional[Gtk.Button] = None) -> None:
+        if self.updater is None:
+            return
+        if self.updater.available:
+            self.updater.install()
+        else:
+            self.updater.check(manual=True)
+
     # ----------------------------------------------------------------- footer
-    def _enable_passwordless(self) -> None:
+    def _enable_passwordless(self, _button: Optional[Gtk.Button] = None) -> None:
         if self._passwordless_busy:
             return
         self._passwordless_busy = True
@@ -545,10 +630,12 @@ class MainWindow(Adw.ApplicationWindow):
         self._render_sidebar()
         self._sync_header()
         self._sync_passwordless(force=True)
+        self._sync_update()
         self._views[self.pane].on_show()
         self.app.refresh_speed_visibility()
 
     def _on_hide(self, _window: Gtk.Widget) -> None:
+        self._views[self.pane].on_hide()
         self.app.refresh_speed_visibility()
 
     def _on_close(self, _window: Gtk.Window) -> bool:

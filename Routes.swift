@@ -91,7 +91,7 @@ final class Store: ObservableObject {
     @Published var error: String?
     @Published var pending = 0                  // reconcile runs queued or running
     @Published var hits: [UUID: Int] = [:]      // how many of each entry's targets are in the table
-    @Published var lanGateway = detectGateway()
+    @Published var lanGateway = ""
 
     var busy: Bool { pending > 0 }
     var active: [UUID: Bool] { Dictionary(uniqueKeysWithValues: config.routes.map { ($0.id, $0.enabled ?? false) }) }
@@ -124,7 +124,13 @@ final class Store: ObservableObject {
             config.gateway = ""
         }
         save()
-        reconcile()
+        background {
+            let g = detectGateway()
+            onMain {
+                self.lanGateway = g
+                self.reconcile()
+            }
+        }
         // Follow network changes: when the router changes, re-apply routes via the new one.
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             background {
@@ -216,20 +222,71 @@ final class Store: ObservableObject {
 
     func set(_ r: Route, _ on: Bool) {
         guard let i = config.routes.firstIndex(where: { $0.id == r.id }) else { return }
-        let stale = on ? resolve(i) : []
+        let routeID = config.routes[i].id
+        let isDomain = config.routes[i].isDomain
+        let host = config.routes[i].net
         withAnimation(.snappy) { config.routes[i].enabled = on }
         save()
-        reconcile(alsoRemove: stale)
+        if on && isDomain {
+            pending += 1
+            background {
+                let ips = resolveIPv4(host)
+                onMain {
+                    self.pending -= 1
+                    var stale: [String] = []
+                    if let idx = self.config.routes.firstIndex(where: { $0.id == routeID }) {
+                        if ips.isEmpty {
+                            self.error = "Couldn’t resolve \(host)."
+                        } else {
+                            let old = self.config.routes[idx].targets
+                            self.config.routes[idx].resolved = ips
+                            let current = self.config.routes[idx].targets
+                            stale = old.filter { !current.contains($0) }
+                            self.save()
+                        }
+                    }
+                    self.reconcile(alsoRemove: stale)
+                }
+            }
+            return
+        }
+        reconcile()
     }
 
     func setAll(_ on: Bool) {
-        var stale: [String] = []
+        var domains: [(UUID, String)] = []
         for i in config.routes.indices {
-            if on { stale += resolve(i) }
             config.routes[i].enabled = on
+            if on && config.routes[i].isDomain {
+                domains.append((config.routes[i].id, config.routes[i].net))
+            }
         }
         save()
-        reconcile(alsoRemove: stale)
+        if !domains.isEmpty {
+            pending += 1
+            background {
+                let resolved = domains.map { ($0.0, $0.1, resolveIPv4($0.1)) }
+                onMain {
+                    self.pending -= 1
+                    var stale: [String] = []
+                    for (rid, host, ips) in resolved {
+                        guard let idx = self.config.routes.firstIndex(where: { $0.id == rid }) else { continue }
+                        if ips.isEmpty {
+                            self.error = "Couldn’t resolve \(host)."
+                        } else {
+                            let old = self.config.routes[idx].targets
+                            self.config.routes[idx].resolved = ips
+                            let current = self.config.routes[idx].targets
+                            stale.append(contentsOf: old.filter { !current.contains($0) })
+                        }
+                    }
+                    self.save()
+                    self.reconcile(alsoRemove: stale)
+                }
+            }
+            return
+        }
+        reconcile()
     }
 
     /// Adds (index nil) or edits a route. Returns an error message for invalid input.

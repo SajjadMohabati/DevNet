@@ -14,6 +14,7 @@ from ..processes import Container, DevProcess, ProcStore
 from ..routes import Route, RouteStore
 from ..speed import SpeedStore, format_speed
 from ..storage import Settings
+from ..updater import UpdateStore
 from .widgets import AppIcon, IPLine, StatusDot, Tile, label
 
 log = logging.getLogger(__name__)
@@ -36,8 +37,9 @@ class PanelWindow(Gtk.Window):
         dns: DNSStore,
         net: NetStore,
         speed: SpeedStore,
+        updater: Optional[UpdateStore] = None,
     ) -> None:
-        super().__init__(title=app_info.APP_NAME)
+        super().__init__(application=app, title=app_info.APP_NAME)
         self.app = app
         self.settings = settings
         self.routes = routes
@@ -45,6 +47,7 @@ class PanelWindow(Gtk.Window):
         self.dns = dns
         self.net = net
         self.speed = speed
+        self.updater = updater
 
         self.set_default_size(330, -1)
         self.set_resizable(False)
@@ -55,6 +58,8 @@ class PanelWindow(Gtk.Window):
 
         self._render_source: Optional[int] = None
         self._focus_source: Optional[int] = None
+        self._hide_source: Optional[int] = None
+        self._was_active = False
         self._tunnel_signature: Tuple = ()
         self._route_signature: Tuple = ()
         self._project_signature: Tuple = ()
@@ -68,6 +73,8 @@ class PanelWindow(Gtk.Window):
             net.subscribe(self._schedule_render),
             speed.subscribe(self._schedule_render),
         ]
+        if updater is not None:
+            self._unsubscribe.append(updater.subscribe(self._schedule_render))
         self.connect("show", self._on_show)
         self.connect("hide", self._on_hide)
         self.connect("close-request", self._on_close)
@@ -87,12 +94,11 @@ class PanelWindow(Gtk.Window):
         outer.set_margin_start(4)
         outer.set_margin_end(4)
 
-        handle = Gtk.WindowHandle()
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         body.add_css_class("devn-panel-body")
-        handle.set_child(body)
-        outer.append(handle)
+        outer.append(body)
 
+        handle = Gtk.WindowHandle()
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         header.append(label(app_info.APP_NAME, "devn-panel-header"))
         spacer = Gtk.Box()
@@ -105,7 +111,22 @@ class PanelWindow(Gtk.Window):
         header.append(self._status_dot)
         self._status_label = label("", "devn-caption", 1.0)
         header.append(self._status_label)
-        body.append(header)
+        handle.set_child(header)
+        body.append(handle)
+
+        # Compact update banner (only visible when a newer release exists or is installing)
+        self._update_banner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._update_banner.add_css_class("devn-ip-card")
+        self._update_banner.set_visible(False)
+        self._update_banner_label = label("", "devn-row-subtitle")
+        self._update_banner_label.set_hexpand(True)
+        self._update_banner_btn = Gtk.Button(label="Update")
+        self._update_banner_btn.add_css_class("suggested-action")
+        self._update_banner_btn.add_css_class("pill")
+        self._update_banner_btn.connect("clicked", self._on_panel_update)
+        self._update_banner.append(self._update_banner_label)
+        self._update_banner.append(self._update_banner_btn)
+        body.append(self._update_banner)
 
         # IPs ------------------------------------------------------------
         ip_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
@@ -185,20 +206,20 @@ class PanelWindow(Gtk.Window):
 
         body.append(Gtk.Separator())
 
-        self._projects_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._projects_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         projects_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        projects_header.append(label("Projects", "devn-row-subtitle"))
+        projects_header.append(label("Projects", "devn-panel-section"))
         spacer = Gtk.Box()
         spacer.set_hexpand(True)
         projects_header.append(spacer)
         self._projects_link = Gtk.Button()
         self._projects_link.add_css_class("flat")
-        self._projects_link.add_css_class("devn-link")
+        self._projects_link.add_css_class("devn-port-link")
         self._projects_link.connect("clicked", lambda _b: self._open("projects"))
         projects_header.append(self._projects_link)
         self._projects_section.append(projects_header)
 
-        self._projects_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._projects_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self._projects_section.append(self._projects_box)
         body.append(self._projects_section)
 
@@ -276,7 +297,22 @@ class PanelWindow(Gtk.Window):
         texts.append(self._speed_host)
         row.append(texts)
 
-        # Like the Mac: tapping the row starts/stops the test; a red stop button shows only while it runs.
+        # Like the Mac: tapping the speed area starts/stops the test; a red stop button shows only while it runs.
+        # Attach the tap gesture to a sub-box (badge + texts) rather than the whole row so clicking
+        # the open chevron or stop button never triggers a duplicate toggle.
+        speed_tap_area = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        speed_tap_area.set_hexpand(True)
+        speed_tap_area.set_valign(Gtk.Align.CENTER)
+        speed_tap_area.set_tooltip_text("Run a speed test")
+        row.remove(badge)
+        row.remove(texts)
+        speed_tap_area.append(badge)
+        speed_tap_area.append(texts)
+        tap = Gtk.GestureClick()
+        tap.connect("released", lambda _g, *_a: self._toggle_speed(None))
+        speed_tap_area.add_controller(tap)
+        row.append(speed_tap_area)
+
         self._speed_button = Gtk.Button.new_from_icon_name("devnet-stop-symbolic")
         self._speed_button.add_css_class("devn-stop-button-running")
         self._speed_button.set_valign(Gtk.Align.CENTER)
@@ -284,10 +320,6 @@ class PanelWindow(Gtk.Window):
         self._speed_button.set_visible(False)
         self._speed_button.connect("clicked", self._toggle_speed)
         row.append(self._speed_button)
-        row.set_tooltip_text("Run a speed test")
-        tap = Gtk.GestureClick()
-        tap.connect("released", lambda g, *_: self._toggle_speed(None))
-        row.add_controller(tap)
 
         open_button = Gtk.Button.new_from_icon_name("devnet-chevron-right-symbolic")
         open_button.add_css_class("devn-speed-chevron")
@@ -306,6 +338,8 @@ class PanelWindow(Gtk.Window):
 
     # ---------------------------------------------------------------- rendering
     def _schedule_render(self) -> None:
+        if not self.get_visible():
+            return
         if self._render_source is not None:
             return
         self._render_source = GLib.idle_add(self._render)
@@ -313,6 +347,7 @@ class PanelWindow(Gtk.Window):
     def _render(self) -> bool:
         self._render_source = None
         self._sync_header()
+        self._sync_update()
         self._sync_network()
         self._sync_speed()
         self._sync_errors()
@@ -342,6 +377,28 @@ class PanelWindow(Gtk.Window):
             self._status_label.set_text(f"{count} VPNs on" if count > 1 else "VPN on")
         else:
             self._status_label.set_text("No VPN")
+
+    def _sync_update(self) -> None:
+        if self.updater is None:
+            self._update_banner.set_visible(False)
+            return
+        u = self.updater
+        show = u.available or u.state in {"downloading", "installing"}
+        self._update_banner.set_visible(show)
+        if not show:
+            return
+        if u.state in {"downloading", "installing"}:
+            self._update_banner_label.set_text(u.status_text or "Updating…")
+            self._update_banner_btn.set_sensitive(False)
+            self._update_banner_btn.set_label("…")
+        elif u.latest is not None:
+            self._update_banner_label.set_text(f"DevNet v{u.latest.version} available")
+            self._update_banner_btn.set_sensitive(True)
+            self._update_banner_btn.set_label("Update")
+
+    def _on_panel_update(self, _button: Optional[Gtk.Button] = None) -> None:
+        if self.updater is not None:
+            self.updater.install()
 
     def _sync_network(self) -> None:
         self._local.set_value(self.net.local_ip)
@@ -549,13 +606,13 @@ class PanelWindow(Gtk.Window):
 
     def _project_base(self, glyph: str, color: str, title: str) -> Tuple[Gtk.Box, Gtk.Box]:
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        row.add_css_class("devn-route-mini")
+        row.add_css_class("devn-project-row")
         row.set_valign(Gtk.Align.CENTER)
         row.append(AppIcon(glyph, None, color, small=True))
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         texts.set_hexpand(True)
         texts.set_valign(Gtk.Align.CENTER)
-        texts.append(label(title, "devn-row-title"))
+        texts.append(label(title, "devn-project-title"))
         row.append(texts)
         return row, texts
 
@@ -565,11 +622,13 @@ class PanelWindow(Gtk.Window):
         for port in process.ports[:2]:
             link = Gtk.LinkButton.new_with_label(f"http://localhost:{port}", f":{port}")
             link.add_css_class("flat")
-            link.add_css_class("devn-link")
+            link.add_css_class("devn-port-link")
+            link.set_valign(Gtk.Align.CENTER)
             row.append(link)
-        stop = Gtk.Button.new_from_icon_name("devnet-close-symbolic")
+        stop = Gtk.Button.new_from_icon_name("window-close-symbolic")
         stop.add_css_class("flat")
         stop.add_css_class("devn-stop-btn")
+        stop.set_valign(Gtk.Align.CENTER)
         stop.set_tooltip_text("Stop")
         stop.connect("clicked", lambda _b, p=process: self.procs.stop(p))
         row.append(stop)
@@ -581,11 +640,13 @@ class PanelWindow(Gtk.Window):
         for port in container.published_ports[:2]:
             link = Gtk.LinkButton.new_with_label(f"http://localhost:{port}", f":{port}")
             link.add_css_class("flat")
-            link.add_css_class("devn-link")
+            link.add_css_class("devn-port-link")
+            link.set_valign(Gtk.Align.CENTER)
             row.append(link)
-        stop = Gtk.Button.new_from_icon_name("devnet-close-symbolic")
+        stop = Gtk.Button.new_from_icon_name("window-close-symbolic")
         stop.add_css_class("flat")
         stop.add_css_class("devn-stop-btn")
+        stop.set_valign(Gtk.Align.CENTER)
         stop.set_tooltip_text("Stop")
         stop.connect("clicked", lambda _b, c=container: self.procs.stop_container(c))
         row.append(stop)
@@ -604,6 +665,10 @@ class PanelWindow(Gtk.Window):
 
     # -- lifecycle --------------------------------------------------------
     def _on_show(self, _window: Gtk.Widget) -> None:
+        self._was_active = self.is_active()
+        if self._hide_source is not None:
+            GLib.source_remove(self._hide_source)
+            self._hide_source = None
         self.net.refresh()
         self.routes.refresh()
         self.dns.refresh()
@@ -612,19 +677,12 @@ class PanelWindow(Gtk.Window):
         self.speed.poke()
         self._render()
         self.app.refresh_speed_visibility()
-        if self._focus_source is not None:
-            GLib.source_remove(self._focus_source)
-        self._focus_source = GLib.timeout_add(120, self._grab)
-
-    def _grab(self) -> bool:
-        self._focus_source = None
-        self.present()
-        return False
 
     def _on_hide(self, _window: Gtk.Widget) -> None:
-        if self._focus_source is not None:
-            GLib.source_remove(self._focus_source)
-            self._focus_source = None
+        self._was_active = False
+        if self._hide_source is not None:
+            GLib.source_remove(self._hide_source)
+            self._hide_source = None
         self.app.refresh_speed_visibility()
 
     def _on_close(self, _window: Gtk.Window) -> bool:
@@ -632,11 +690,20 @@ class PanelWindow(Gtk.Window):
         return True
 
     def _active_changed(self, *_args) -> None:
-        if self.get_visible() and not self.is_active():
-            GLib.timeout_add(180, self._hide_if_inactive)
+        if self.is_active():
+            self._was_active = True
+            if self._hide_source is not None:
+                GLib.source_remove(self._hide_source)
+                self._hide_source = None
+            return
+        if self.get_visible() and self._was_active and not self._dns_popover.get_visible():
+            if self._hide_source is not None:
+                GLib.source_remove(self._hide_source)
+            self._hide_source = GLib.timeout_add(220, self._hide_if_inactive)
 
     def _hide_if_inactive(self) -> bool:
-        if not self.is_active():
+        self._hide_source = None
+        if self.get_visible() and not self.is_active() and not self._dns_popover.get_visible():
             self.set_visible(False)
         return False
 

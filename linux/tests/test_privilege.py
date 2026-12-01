@@ -98,6 +98,19 @@ polkit.addRule(function(action, subject) {{
             )
             self.assertFalse(privilege.passwordless())
 
+    def test_falls_back_to_state_marker_when_polkit_dir_unreadable(self) -> None:
+        state_file = Path(self.temp.name) / "passwordless.json"
+        state_file.write_text(
+            f'{{"user": "alice", "helper": "{privilege.HELPER}"}}',
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(privilege, "PASSWORDLESS_STATE", state_file),
+            mock.patch.object(Path, "read_text", side_effect=[PermissionError("denied"), state_file.read_text()]),
+            mock.patch.dict(os.environ, {"USER": "alice"}),
+        ):
+            self.assertTrue(privilege.passwordless())
+
 
 if __name__ == "__main__":
     unittest.main()

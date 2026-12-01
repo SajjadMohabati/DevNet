@@ -101,7 +101,13 @@ class AppIcon(Gtk.Box):
             image.set_size_request(20 if small else 26, 20 if small else 26)
             self.append(image)
         else:
-            self.append(label(text or "??", None, 0.5))
+            glyph_label = label(text or "??", "devn-app-text", 0.5)
+            glyph_label.set_ellipsize(Pango.EllipsizeMode.NONE)
+            glyph_label.set_halign(Gtk.Align.CENTER)
+            glyph_label.set_valign(Gtk.Align.CENTER)
+            glyph_label.set_hexpand(True)
+            glyph_label.set_vexpand(True)
+            self.append(glyph_label)
 
 
 class Badge(Gtk.Label):

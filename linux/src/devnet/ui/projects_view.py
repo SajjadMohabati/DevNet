@@ -54,6 +54,7 @@ class ProjectsView(Gtk.Box):
         self.append(self._stack)
 
         self._rows: List[tuple] = []
+        self._list_signature: Optional[tuple] = None
         self._unsubscribe = store.subscribe(self._schedule_render)
         self._render()
 
@@ -78,7 +79,9 @@ class ProjectsView(Gtk.Box):
         return menu
 
     # -- rendering --------------------------------------------------------
-    def _schedule_render(self) -> None:
+    def _schedule_render(self, force: bool = False) -> None:
+        if not force and not self.get_mapped():
+            return
         if self._render_source is not None:
             return
         self._render_source = GLib.idle_add(self._render)
@@ -87,25 +90,38 @@ class ProjectsView(Gtk.Box):
         self._render_source = None
         self._updating = True
         try:
-            for row in self._rows:
-                parent, widget = row
-                parent.remove(widget)
-            self._rows = []
-
-            for process in self.store.items:
-                row = self._process_row(process)
-                self._process_group.add(row)
-                self._rows.append((self._process_group, row))
-            for container in self.store.containers:
-                row = self._container_row(container)
-                self._docker_group.add(row)
-                self._rows.append((self._docker_group, row))
-
-            self._process_group.set_visible(bool(self.store.items))
-            self._docker_group.set_visible(bool(self.store.docker_up and self.store.containers))
-            self._stack.set_visible_child_name(
-                "list" if (self.store.items or self.store.containers) else "empty"
+            signature = (
+                tuple(
+                    (p.pid, p.project, p.subtitle, tuple(p.ports), p.cwd, self.store.is_stopping(p))
+                    for p in self.store.items
+                ),
+                self.store.docker_up,
+                tuple(
+                    (c.id, c.name, c.image, c.status, c.ports, self.store.is_stopping(c))
+                    for c in self.store.containers
+                ),
             )
+            if signature != self._list_signature:
+                self._list_signature = signature
+                for row in self._rows:
+                    parent, widget = row
+                    parent.remove(widget)
+                self._rows = []
+
+                for process in self.store.items:
+                    row = self._process_row(process)
+                    self._process_group.add(row)
+                    self._rows.append((self._process_group, row))
+                for container in self.store.containers:
+                    row = self._container_row(container)
+                    self._docker_group.add(row)
+                    self._rows.append((self._docker_group, row))
+
+                self._process_group.set_visible(bool(self.store.items))
+                self._docker_group.set_visible(bool(self.store.docker_up and self.store.containers))
+                self._stack.set_visible_child_name(
+                    "list" if (self.store.items or self.store.containers) else "empty"
+                )
             self.subtitle = f"{self.store.count} running"
         finally:
             self._updating = False
@@ -124,6 +140,7 @@ class ProjectsView(Gtk.Box):
             link = Gtk.LinkButton.new_with_label(f"http://localhost:{port}", f":{port}")
             link.set_tooltip_text(f"Open http://localhost:{port}")
             link.add_css_class("flat")
+            link.add_css_class("devn-port-link")
             suffix.append(link)
         suffix.append(self._process_menu(process))
         stopping = self.store.is_stopping(process)
@@ -190,6 +207,7 @@ class ProjectsView(Gtk.Box):
         for port in container.published_ports[:3]:
             link = Gtk.LinkButton.new_with_label(f"http://localhost:{port}", f":{port}")
             link.add_css_class("flat")
+            link.add_css_class("devn-port-link")
             suffix.append(link)
         stopping = self.store.is_stopping(container)
         stop = Gtk.Button(label="Stopping…" if stopping else "Stop")
@@ -203,7 +221,7 @@ class ProjectsView(Gtk.Box):
     # -- lifecycle --------------------------------------------------------
     def on_show(self) -> None:
         self.store.refresh()
-        self._schedule_render()
+        self._schedule_render(force=True)
         if self._timer is None:
             self._timer = GLib.timeout_add_seconds(3, self._tick)
 

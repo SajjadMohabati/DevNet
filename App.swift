@@ -218,10 +218,11 @@ struct MainWindow: View {
     }
 }
 
-/// Bottom of the sidebar: passwordless setup, launch at login, credits.
+/// Bottom of the sidebar: passwordless setup, launch at login, updates, credits.
 struct SidebarFooter: View {
     @EnvironmentObject var routes: Store
     @EnvironmentObject var dns: DNSStore
+    @EnvironmentObject var updater: UpdateStore
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var passwordless = true
 
@@ -253,6 +254,47 @@ struct SidebarFooter: View {
                     do { try on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
                     catch { launchAtLogin = !on }
                 }
+            VStack(alignment: .leading, spacing: 4) {
+                if updater.state == .downloading || updater.state == .installing {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(updater.statusText).font(.caption).foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: updater.progress).progressViewStyle(.linear)
+                } else if updater.available, let release = updater.latest {
+                    Button {
+                        updater.install()
+                    } label: {
+                        Label("Update to v\(release.version)", systemImage: "arrow.down.circle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else {
+                    Button {
+                        updater.check(manual: true)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if updater.state == .checking {
+                                ProgressView().controlSize(.mini)
+                                Text("Checking for updates…")
+                            } else if updater.state == .upToDate {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                                Text("Up to date")
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                Text("Check for Updates")
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .disabled(updater.busy)
+                }
+                if let err = updater.error {
+                    Text(err).font(.caption2).foregroundStyle(.red).lineLimit(2)
+                }
+            }
             Divider()
             HStack(spacing: 4) {
                 Text("DevNet \(AppInfo.version) · by").foregroundStyle(.tertiary)
@@ -326,6 +368,7 @@ struct MenuPanel: View {
     @EnvironmentObject var dns: DNSStore
     @EnvironmentObject var net: NetStore
     @EnvironmentObject var speed: SpeedStore
+    @EnvironmentObject var updater: UpdateStore
     @AppStorage("menuShowRoutes") private var showRoutes = false
 
     var dnsName: String {
@@ -347,6 +390,26 @@ struct MenuPanel: View {
                     Text(net.tunnels.count > 1 ? "\(net.tunnels.count) VPNs on" : net.vpn ? "VPN on" : "No VPN")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
+            }
+
+            if updater.available || updater.state == .downloading || updater.state == .installing {
+                HStack(spacing: 8) {
+                    if updater.state == .downloading || updater.state == .installing {
+                        ProgressView().controlSize(.mini)
+                        Text(updater.statusText).font(.system(size: 11)).foregroundStyle(.secondary)
+                        Spacer()
+                    } else if let release = updater.latest {
+                        Text("DevNet v\(release.version) available")
+                            .font(.system(size: 11, weight: .medium))
+                        Spacer()
+                        Button("Update") { updater.install() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             // IPs
@@ -518,7 +581,7 @@ struct DevNetApp: App {
 
     init() {
         // Create the stores before SwiftUI observes them (their init publishes changes).
-        _ = (Shared.routes, Shared.procs, Shared.dns, Shared.net, Shared.speed)
+        _ = (Shared.routes, Shared.procs, Shared.dns, Shared.net, Shared.speed, Shared.updater)
     }
 
     var body: some Scene {

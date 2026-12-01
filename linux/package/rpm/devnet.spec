@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           devnet
-Version:        1.3.0
+Version:        1.4.0
 Release:        1%{?dist}
 Summary:        Split tunneling, DNS switching and local dev servers
 License:        MIT
@@ -111,5 +111,8 @@ fi
 %{_datadir}/icons/hicolor/*/apps/org.devnet.App.png
 
 %changelog
+* Tue Dec 01 2026 Sajjad Mohabati <sajjadmohabati@users.noreply.github.com> - 1.4.0-1
+- Built-in GitHub Releases updater, GNOME tray/panel fixes, UI polish and performance optimizations.
+
 * Fri Oct 23 2026 Sajjad Mohabati <sajjadmohabati@users.noreply.github.com> - 1.3.0-1
 - Initial native Linux release.

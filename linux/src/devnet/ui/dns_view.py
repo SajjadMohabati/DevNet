@@ -49,12 +49,17 @@ class DNSView(Gtk.Box):
         scroller.set_vexpand(True)
         self.append(scroller)
 
-        self._rows: List[tuple] = []
+        self._service_rows_list: List[Adw.PreferencesRow] = []
+        self._preset_rows_list: List[Adw.PreferencesRow] = []
+        self._service_signature: Optional[tuple] = None
+        self._preset_signature: Optional[tuple] = None
         self._unsubscribe = store.subscribe(self._schedule_render)
         self._render()
 
     # -- rendering --------------------------------------------------------
-    def _schedule_render(self) -> None:
+    def _schedule_render(self, force: bool = False) -> None:
+        if not force and not self.get_mapped():
+            return
         if self._render_source is not None:
             return
         self._render_source = GLib.idle_add(self._render)
@@ -63,14 +68,40 @@ class DNSView(Gtk.Box):
         self._render_source = None
         self._updating = True
         try:
-            for parent, row in self._rows:
-                parent.remove(row)
-            self._rows = []
+            active_preset = self.store.active_preset
+            active_id = active_preset.id if active_preset else ""
 
-            self._service_rows()
-            self._preset_rows()
+            service_sig = (
+                tuple(self.store.links),
+                self.store.service,
+                tuple(self.store.current),
+                self.store.current_iface,
+                active_id,
+                self.store.vpn_controls_dns,
+                self.store.helper_installed,
+                bool(self.store.configured),
+                self.store.busy,
+            )
+            if service_sig != self._service_signature:
+                self._service_signature = service_sig
+                for row in self._service_rows_list:
+                    self._service_group.remove(row)
+                self._service_rows_list = []
+                self._service_rows()
 
-            self.subtitle = (self.store.active_preset.name if self.store.active_preset else "Automatic")
+            preset_sig = (
+                active_id,
+                self.store.busy,
+                tuple((p.id, p.name, tuple(p.servers), self.store.latency.get(p.servers[0] if p.servers else "")) for p in self.store.presets),
+            )
+            if preset_sig != self._preset_signature:
+                self._preset_signature = preset_sig
+                for row in self._preset_rows_list:
+                    self._presets_group.remove(row)
+                self._preset_rows_list = []
+                self._preset_rows()
+
+            self.subtitle = (active_preset.name if active_preset else "Automatic")
             self._test_spinner.set_visible(self.store.testing)
             if self.store.testing:
                 self._test_spinner.start()
@@ -85,7 +116,10 @@ class DNSView(Gtk.Box):
 
     def _add_row(self, parent, row: Adw.PreferencesRow) -> None:
         parent.add(row)
-        self._rows.append((parent, row))
+        if parent is self._service_group:
+            self._service_rows_list.append(row)
+        else:
+            self._preset_rows_list.append(row)
 
     def _service_rows(self) -> None:
         link_row = Adw.ActionRow()
@@ -160,6 +194,7 @@ class DNSView(Gtk.Box):
             suffix.append(button("devnet-info-symbolic", "Edit preset", lambda i=index: self._edit(i)))
             switch = Gtk.Switch()
             switch.set_active(self.store.is_active(preset))
+            switch.set_sensitive(not self.store.busy)
             switch.set_valign(Gtk.Align.CENTER)
             switch.connect("state-set", self._on_switch, preset)
             suffix.append(switch)
@@ -177,7 +212,7 @@ class DNSView(Gtk.Box):
     def _on_switch(self, _switch: Gtk.Switch, state: bool, preset: DNSPreset) -> bool:
         if not self._updating:
             servers = preset.servers if state else []
-            GLib.idle_add(lambda: self.store.apply(servers))
+            GLib.idle_add(lambda: (self.store.apply(servers), False)[1])
         return False
 
     def _test(self) -> None:
@@ -208,7 +243,7 @@ class DNSView(Gtk.Box):
     # -- lifecycle --------------------------------------------------------
     def on_show(self) -> None:
         self.store.refresh()
-        self._schedule_render()
+        self._schedule_render(force=True)
 
     def on_hide(self) -> None:
         pass

@@ -32,11 +32,12 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 HELPER_PATH = Path("/usr/libexec/devnet/devnet-helper")
 STATE_DIR = Path("/var/lib/devnet")
 DNS_STATE = STATE_DIR / "dns.json"
 DNS_BACKUP = STATE_DIR / "dns-backup.json"
+PASSWORDLESS_STATE = STATE_DIR / "passwordless.json"
 POLKIT_RULE = Path("/etc/polkit-1/rules.d/50-devnet.rules")
 LOCK_PATH = Path("/run/devnet-helper.lock")
 RESOLV_CONF = Path("/etc/resolv.conf")
@@ -751,6 +752,11 @@ def enable_passwordless(user: str) -> None:
         except OSError:
             pass
         fail(f"Could not install the polkit rule: {exc}")
+    write_json(
+        PASSWORDLESS_STATE,
+        {"user": user, "helper": str(HELPER_PATH), "updated": int(time.time())},
+        mode=0o644,
+    )
 
 
 def remove_passwordless() -> None:
@@ -760,6 +766,59 @@ def remove_passwordless() -> None:
         pass
     except OSError as exc:
         fail(f"Could not remove the polkit rule: {exc}")
+    try:
+        PASSWORDLESS_STATE.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------- update
+
+
+def install_update(raw_path: Any) -> None:
+    if not isinstance(raw_path, str) or not raw_path:
+        fail("Missing update package path.")
+    path = Path(raw_path)
+    if not path.is_absolute():
+        fail("Update package path must be absolute.")
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        fail(f"Could not read update package: {exc}")
+    if not stat.S_ISREG(info.st_mode):
+        fail("Update package must be a regular file.")
+    uid = caller_uid()
+    if uid is not None and info.st_uid != uid:
+        fail("Update package does not belong to the invoking user.")
+
+    lower = path.name.lower()
+    if lower.endswith(".deb"):
+        if not shutil.which("dpkg-deb") or not shutil.which("dpkg"):
+            fail("dpkg is not available on this system.")
+        check = run(["dpkg-deb", "-f", str(path), "Package"], timeout=15)
+        if check.returncode != 0 or check.stdout.strip() != "devnet":
+            fail("The downloaded file is not a valid DevNet .deb package.")
+        result = run(["dpkg", "-i", str(path)], timeout=120)
+        if result.returncode != 0:
+            message = (result.stderr or result.stdout or "").strip()
+            fail(message.splitlines()[-1][:500] if message else "dpkg install failed.")
+        return
+
+    if lower.endswith(".rpm"):
+        if not shutil.which("rpm"):
+            fail("rpm is not available on this system.")
+        check = run(["rpm", "-qp", "--qf", "%{NAME}", str(path)], timeout=15)
+        if check.returncode != 0 or check.stdout.strip() != "devnet":
+            fail("The downloaded file is not a valid DevNet .rpm package.")
+        result = run(["rpm", "-Uvh", "--replacepkgs", str(path)], timeout=120)
+        if result.returncode != 0:
+            message = (result.stderr or result.stdout or "").strip()
+            fail(message.splitlines()[-1][:500] if message else "rpm install failed.")
+        return
+
+    fail("Unsupported package format (expected .deb or .rpm).")
 
 
 # ---------------------------------------------------------------------- status
@@ -812,6 +871,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "dns-flush",
         "enable-passwordless",
         "remove-passwordless",
+        "install-update",
     }
     if action not in allowed:
         print(f"Unknown action: {action}", file=sys.stderr)
@@ -842,6 +902,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             enable_passwordless(user)
         elif action == "remove-passwordless":
             remove_passwordless()
+        elif action == "install-update":
+            install_update(request.get("path"))
         return 0
     except HelperError as exc:
         print(str(exc), file=sys.stderr)

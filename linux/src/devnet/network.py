@@ -489,7 +489,7 @@ class NetworkSnapshot:
     routed_ip: str = ""
 
 
-def snapshot() -> NetworkSnapshot:
+def snapshot(check_gateway: bool = True) -> NetworkSnapshot:
     default_dev = default_interface()
     lan = lan_route()
     physical = lan.device or (physical_interfaces(up_only=True) or [""])[0]
@@ -498,7 +498,7 @@ def snapshot() -> NetworkSnapshot:
         physical_iface=physical,
         local_ip=ipv4_address(physical) if physical else "",
         gateway=lan.gateway,
-        gateway_up=gateway_reachable(lan.gateway),
+        gateway_up=gateway_reachable(lan.gateway) if check_gateway else None,
         tunnels=tunnels(default_dev),
     )
 
@@ -566,30 +566,36 @@ class NetStore:
 
     def _refresh_worker(self) -> None:
         try:
-            snap = snapshot()
+            snap = snapshot(check_gateway=False)
         except Exception as exc:  # pragma: no cover - defensive
             log.warning("network refresh failed: %s", exc)
             on_main(self._fail)
             return
 
         jobs: List[tuple] = []
+        if snap.gateway:
+            jobs.append(("gateway_up", lambda gw=snap.gateway: gateway_reachable(gw)))
         if snap.physical_iface:
             jobs.append(("direct", lambda name=snap.physical_iface: public_ip(name)))
         for tunnel in snap.tunnels:
             jobs.append((tunnel.iface, lambda name=tunnel.iface: public_ip(name)))
         jobs.append(("routed", routed_ip))
-        results: Dict[str, str] = {}
+        results: Dict[str, object] = {}
         if jobs:
             import concurrent.futures
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(jobs))) as pool:
                 futures = {pool.submit(job): key for key, job in jobs}
                 for future in concurrent.futures.as_completed(futures):
+                    key = futures[future]
                     try:
-                        results[futures[future]] = future.result()
+                        results[key] = future.result()
                     except Exception:
-                        results[futures[future]] = ""
-        on_main(lambda: self._publish(snap, results))
+                        results[key] = None if key == "gateway_up" else ""
+        if "gateway_up" in results:
+            snap.gateway_up = results["gateway_up"]  # type: ignore[assignment]
+        str_results = {k: str(v) for k, v in results.items() if k != "gateway_up" and isinstance(v, str)}
+        on_main(lambda: self._publish(snap, str_results))
 
     def _fail(self) -> None:
         self._refreshing = False

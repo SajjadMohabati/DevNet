@@ -192,6 +192,7 @@ class SpeedView(Gtk.Box):
         clear.set_halign(Gtk.Align.FILL)
         clear.set_sensitive(bool(self.store.history))
         clear.connect("clicked", lambda _b: (popover.popdown(), self.store.clear_history()))
+        self._clear_history_btn = clear
         box.append(clear)
         popover.set_child(box)
         menu.set_popover(popover)
@@ -209,7 +210,9 @@ class SpeedView(Gtk.Box):
             self.store.start()
 
     # -- rendering --------------------------------------------------------
-    def _schedule_render(self) -> None:
+    def _schedule_render(self, force: bool = False) -> None:
+        if not force and not self.get_mapped():
+            return
         if self._render_source is not None:
             return
         self._render_source = GLib.idle_add(self._render)
@@ -451,7 +454,9 @@ class SpeedView(Gtk.Box):
         self._connection_card.set_visible(True)
 
     def _sync_history(self) -> None:
-        signature = tuple(result.id for result in self.store.history)
+        if hasattr(self, "_clear_history_btn"):
+            self._clear_history_btn.set_sensitive(bool(self.store.history))
+        signature = (self.store.use_bytes, tuple(result.id for result in self.store.history))
         if signature == self._history_signature:
             return
         self._history_signature = signature
@@ -523,7 +528,7 @@ class SpeedView(Gtk.Box):
     def on_show(self) -> None:
         self.store.fetch_meta()
         self.store.poke()
-        self._schedule_render()
+        self._schedule_render(force=True)
 
     def on_hide(self) -> None:
         pass

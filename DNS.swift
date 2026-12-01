@@ -90,14 +90,27 @@ final class DNSStore: ObservableObject {
     static let helper = "/usr/local/libexec/devnet-dns"
     var helperInstalled: Bool { FileManager.default.isExecutableFile(atPath: Self.helper) }
 
+    private var refreshing = false
+    private var applying = false
+
     func refresh() {
-        services = sh("/usr/sbin/networksetup", "-listallnetworkservices").split(separator: "\n").dropFirst()
-            .map(String.init).filter { !$0.hasPrefix("*") }
-        let e = Self.effective()
-        withAnimation(.snappy) {
-            current = e.servers
-            currentIface = e.iface
-            configured = Self.read(service)
+        guard !refreshing else { return }
+        refreshing = true
+        let svc = service
+        background {
+            let list = sh("/usr/sbin/networksetup", "-listallnetworkservices").split(separator: "\n").dropFirst()
+                .map(String.init).filter { !$0.hasPrefix("*") }
+            let e = Self.effective()
+            let conf = Self.read(svc)
+            onMain {
+                withAnimation(.snappy) {
+                    self.services = list
+                    self.current = e.servers
+                    self.currentIface = e.iface
+                    self.configured = conf
+                }
+                self.refreshing = false
+            }
         }
     }
 
@@ -117,23 +130,44 @@ final class DNSStore: ObservableObject {
     /// Sets DNS (empty list = automatic). Saved on the selected service, and — via the helper — applied live
     /// to every active service including VPNs, whose DNS would otherwise win.
     func apply(_ servers: [String]) {
+        guard !applying else { return }
+        applying = true
         error = nil
-        var cmds: [Cmd] = [["/usr/sbin/networksetup", "-setdnsservers", service] + (servers.isEmpty ? ["Empty"] : servers)]
-        if helperInstalled { cmds.append([Self.helper] + (servers.isEmpty ? ["reset"] : ["set"] + servers)) }
-        if let e = runAdmin(cmds), !e.isEmpty { error = e }
-        refresh()
-        if !helperInstalled && vpnControlsDNS && !servers.isEmpty && current != servers {
-            error = "Your VPN (\(currentIface)) sets its own DNS. Click “Enable Passwordless Mode” in the DevNet window so it can override it."
+        let svc = service
+        let hasHelper = helperInstalled
+        var cmds: [Cmd] = [["/usr/sbin/networksetup", "-setdnsservers", svc] + (servers.isEmpty ? ["Empty"] : servers)]
+        if hasHelper { cmds.append([Self.helper] + (servers.isEmpty ? ["reset"] : ["set"] + servers)) }
+        background {
+            let e = runAdmin(cmds)
+            let eff = Self.effective()
+            let conf = Self.read(svc)
+            onMain {
+                self.applying = false
+                if let e, !e.isEmpty { self.error = e }
+                withAnimation(.snappy) {
+                    self.current = eff.servers
+                    self.currentIface = eff.iface
+                    self.configured = conf
+                }
+                if !hasHelper && self.vpnControlsDNS && !servers.isEmpty && self.current != servers {
+                    self.error = "Your VPN (\(self.currentIface)) sets its own DNS. Click “Enable Passwordless Mode” in the DevNet window so it can override it."
+                }
+            }
         }
     }
 
     func flushCache() {
-        if let e = runAdmin([["/usr/bin/dscacheutil", "-flushcache"], ["/usr/bin/killall", "-HUP", "mDNSResponder"]]) {
-            if !e.isEmpty { error = e }
-            return
+        background {
+            let e = runAdmin([["/usr/bin/dscacheutil", "-flushcache"], ["/usr/bin/killall", "-HUP", "mDNSResponder"]])
+            onMain {
+                if let e {
+                    if !e.isEmpty { self.error = e }
+                    return
+                }
+                withAnimation(.snappy) { self.flushed = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { withAnimation(.snappy) { self.flushed = false } }
+            }
         }
-        withAnimation(.snappy) { flushed = true }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { withAnimation(.snappy) { self.flushed = false } }
     }
 
     /// Measures a DNS lookup against the first server of every preset, in parallel.

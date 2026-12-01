@@ -85,5 +85,24 @@ class TrayRetryTest(unittest.TestCase):
         tray._register_with_watcher.assert_not_called()
 
 
+class DBusMenuLayoutTest(unittest.TestCase):
+    def test_layout_children_are_not_double_wrapped_variants(self) -> None:
+        tray = _tray()
+        root = tray._build_menu()
+        layout = tray._layout(root, -1)
+        variant = GLib.Variant("(u(ia{sv}av))", (1, layout))
+        _rev, (_root_id, _root_props, children) = variant.unpack()
+        self.assertGreater(len(children), 0)
+        for child in children:
+            # Each child unpacked from 'av' must directly be a 3-tuple (id, props, children),
+            # never a nested GLib.Variant (which breaks ubuntu-appindicators' dbusMenu.js).
+            self.assertIsInstance(child, tuple)
+            self.assertEqual(len(child), 3)
+            child_id, child_props, grandchildren = child
+            self.assertIsInstance(child_id, int)
+            self.assertIsInstance(child_props, dict)
+            self.assertIsInstance(grandchildren, list)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -198,11 +198,23 @@ class DNSStore:
         self.applied = read_applied_servers()
         self._last_reapply = 0.0
         self._refreshing = False
+        self._closed = False
+        self._maintenance_source: Optional[int] = None
         self._listeners: List[Callable[[], None]] = []
 
         self.refresh()
         if GLib is not None:
-            GLib.timeout_add_seconds(20, self._maintenance_tick)
+            self._maintenance_source = GLib.timeout_add_seconds(20, self._maintenance_tick)
+
+    def close(self) -> None:
+        self._closed = True
+        if self._maintenance_source is not None and GLib is not None:
+            try:
+                GLib.source_remove(self._maintenance_source)
+            except Exception:
+                pass
+            self._maintenance_source = None
+        self._listeners.clear()
 
     # ------------------------------------------------------------------ events
 
@@ -274,36 +286,52 @@ class DNSStore:
 
     # ------------------------------------------------------------------ reading
 
+    def _effective_from_resolved(
+        self,
+        links: Dict[str, ResolvedLink],
+        global_servers: List[str],
+        default: str,
+    ) -> List[str]:
+        if default in links and links[default].servers:
+            return links[default].servers
+        for link in links.values():
+            if link.default_route and link.servers:
+                return link.servers
+        if global_servers:
+            return global_servers
+        for link in links.values():
+            if link.servers:
+                return link.servers
+        return parse_resolv_conf(read_file(str(RESOLV_CONF)))
+
     def _effective_dns(self) -> List[str]:
         if which("resolvectl"):
             result = run(["resolvectl", "status"], timeout=5)
             if result.returncode == 0:
                 links, global_servers = parse_resolvectl_status(result.stdout)
-                default = default_interface()
-                if default in links and links[default].servers:
-                    return links[default].servers
-                for link in links.values():
-                    if link.default_route and link.servers:
-                        return link.servers
-                if global_servers:
-                    return global_servers
-                for link in links.values():
-                    if link.servers:
-                        return link.servers
+                return self._effective_from_resolved(links, global_servers, default_interface())
         return parse_resolv_conf(read_file(str(RESOLV_CONF)))
 
-    def _read_links(self) -> tuple[str, List[str], Dict[str, ResolvedLink], List[str], str]:
-        backend = detect_backend()
+    def _read_links(self) -> tuple[str, List[str], Dict[str, ResolvedLink], List[str], str, List[str]]:
         links_map: Dict[str, ResolvedLink] = {}
         global_servers: List[str] = []
-        if backend == "systemd-resolved":
+        backend = "resolv.conf"
+        if which("resolvectl"):
             result = run(["resolvectl", "status"], timeout=5)
             if result.returncode == 0:
+                backend = "systemd-resolved"
                 links_map, global_servers = parse_resolvectl_status(result.stdout)
+        if backend == "resolv.conf" and which("nmcli"):
+            if run(["nmcli", "general", "status"], timeout=4).returncode == 0:
+                backend = "NetworkManager"
+
         names = [name for name in links_map if name != "lo"] if links_map else interfaces(up_only=True)
         default = default_interface()
         names.sort(key=lambda name: (name != default, name))
-        current = self._effective_dns()
+        if backend == "systemd-resolved":
+            current = self._effective_from_resolved(links_map, global_servers, default)
+        else:
+            current = parse_resolv_conf(read_file(str(RESOLV_CONF)))
         iface = default if default in names else (names[0] if names else "")
         if backend == "systemd-resolved":
             if default in links_map and links_map[default].servers:
@@ -313,23 +341,24 @@ class DNSStore:
                     if link.default_route and link.servers:
                         iface = link.name
                         break
-        return backend, names, links_map, global_servers, iface
+        return backend, names, links_map, global_servers, iface, current
 
     def refresh(self) -> None:
-        if self._refreshing:
+        if self._refreshing or self._closed:
             return
         self._refreshing = True
         background(self._refresh_worker)
 
     def _refresh_worker(self) -> None:
-        backend, names, links_map, _global, iface = self._read_links()
-        current = self._effective_dns()
+        backend, names, links_map, _global, iface, current = self._read_links()
         service = self.service if self.service in names else (names[0] if names else "")
         configured = links_map[service].servers if service in links_map else []
         applied = read_applied_servers()
 
         def update() -> None:
             self._refreshing = False
+            if self._closed:
+                return
             self.backend = backend
             self.links = names
             if service and service != self.service:

@@ -27,11 +27,19 @@ MEDIA_KEYS_SCHEMA = SCHEMA + ".custom-keybinding"
 DEFAULT_ACCELERATOR = "<Control><Shift>i"
 
 
+_AVAILABLE_CACHE: Optional[bool] = None
+
+
 def available() -> bool:
+    global _AVAILABLE_CACHE
+    if _AVAILABLE_CACHE is not None:
+        return _AVAILABLE_CACHE
     if not shutil.which("gsettings"):
+        _AVAILABLE_CACHE = False
         return False
     result = run(["gsettings", "list-schemas"], timeout=5)
-    return SCHEMA in result.stdout.splitlines()
+    _AVAILABLE_CACHE = SCHEMA in result.stdout.splitlines()
+    return _AVAILABLE_CACHE
 
 
 def _read_list() -> List[str]:
@@ -64,8 +72,8 @@ class ShortcutManager:
         self.registered = False
 
     def register(self, accelerator: str, command: str) -> Optional[str]:
-        self.unregister(keep_setting=True)
         if not available():
+            self.registered = False
             return (
                 "Global shortcuts need GNOME (gsettings). The menu-bar icon and "
                 "“devnet --panel” still work."

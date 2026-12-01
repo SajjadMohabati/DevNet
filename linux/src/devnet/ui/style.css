@@ -103,7 +103,15 @@ image.devn-app-glyph,
   min-width: 20px;
   min-height: 20px;
   border-radius: 6px;
-  font-size: 9px;
+  font-size: 9.5px;
+  font-weight: 800;
+}
+
+.devn-app-text {
+  color: white;
+  font-weight: 800;
+  padding: 0;
+  margin: 0;
 }
 
 .devn-app-icon.blue { background-image: linear-gradient(180deg, #3395ff, #007aff); }
@@ -278,19 +286,66 @@ image.devn-app-glyph,
 }
 
 .devn-panel {
-  background-color: @popover_bg_color;
+  background-color: @window_bg_color;
   border-radius: 14px;
-  border: 1px solid alpha(@window_fg_color, 0.10);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  border: 1px solid alpha(@window_fg_color, 0.12);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
 .devn-panel-body {
-  padding: 10px;
+  padding: 12px;
 }
 
 .devn-panel-header {
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 800;
+}
+
+.devn-panel-section {
+  font-size: 11px;
+  font-weight: 700;
+  color: alpha(@window_fg_color, 0.55);
+  padding: 0 2px;
+}
+
+.devn-project-row {
+  padding: 3px 4px;
+  min-height: 26px;
+  border-radius: 8px;
+  transition: background-color 120ms ease;
+}
+
+.devn-project-row:hover {
+  background-color: alpha(@window_fg_color, 0.05);
+}
+
+.devn-project-title {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.devn-port-link,
+.devn-port-link:hover,
+.devn-port-link:visited {
+  padding: 1px 6px;
+  min-height: 0;
+  min-width: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  border: none;
+  color: #3584e4;
+}
+
+.devn-port-link:hover {
+  background-color: alpha(#3584e4, 0.14);
+}
+
+.devn-port-link label {
+  text-decoration: none;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
 }
 
 .devn-status-dot {
@@ -542,36 +597,42 @@ image.devn-app-glyph,
 }
 
 .devn-stop-btn {
-  min-width: 20px;
-  min-height: 20px;
+  min-width: 18px;
+  min-height: 18px;
   padding: 0;
   border-radius: 99px;
-  background: transparent;
+  background-color: alpha(@window_fg_color, 0.14);
   border: none;
   box-shadow: none;
-  color: alpha(@window_fg_color, 0.45);
-  transition: color 140ms ease, background-color 140ms ease;
+  color: alpha(@window_fg_color, 0.72);
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.devn-stop-btn image {
+  -gtk-icon-size: 11px;
 }
 
 .devn-stop-btn:hover {
-  color: #e01b24;
-  background-color: alpha(#e01b24, 0.12);
+  color: white;
+  background-color: #e01b24;
 }
 
 /* Panel footer and credit line: quiet, secondary text like the Mac panel. */
 .devn-footer-button {
-  padding: 2px 4px;
+  padding: 3px 6px;
   min-height: 24px;
-  color: alpha(@window_fg_color, 0.62);
+  border-radius: 7px;
+  color: alpha(@window_fg_color, 0.68);
 }
 
 .devn-footer-button label {
   font-size: 12px;
-  font-weight: 400;
+  font-weight: 500;
 }
 
 .devn-footer-button:hover {
   color: @window_fg_color;
+  background-color: alpha(@window_fg_color, 0.07);
 }
 
 .devn-credit {

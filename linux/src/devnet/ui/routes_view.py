@@ -74,6 +74,7 @@ class RoutesView(Gtk.Box):
 
         self._page = page_widget
         self._route_rows: List[Adw.PreferencesRow] = []
+        self._route_signature: Optional[tuple] = None
         self._unsubscribe = store.subscribe(self._schedule_render)
         self._render()
 
@@ -104,7 +105,9 @@ class RoutesView(Gtk.Box):
         return menu
 
     # -- rendering --------------------------------------------------------
-    def _schedule_render(self) -> None:
+    def _schedule_render(self, force: bool = False) -> None:
+        if not force and not self.get_mapped():
+            return
         if self._render_source is not None:
             return
         self._render_source = GLib.idle_add(self._render)
@@ -126,19 +129,38 @@ class RoutesView(Gtk.Box):
                 self._spinner.stop()
             self.subtitle = f"{active} of {total} active"
 
-            for row in self._route_rows:
-                self._routes_group.remove(row)
-            self._route_rows = []
-            if not self.store.config.routes:
-                empty = Adw.ActionRow()
-                empty.set_title("No routes yet")
-                empty.set_subtitle("Click + to add a network, domain or country.")
-                empty.set_sensitive(False)
-                self._routes_group.add(empty)
-                self._route_rows.append(empty)
-            else:
-                for index, route in enumerate(self.store.config.routes):
-                    self._route_rows.append(self._route_row(index, route))
+            signature = (
+                self.store.busy,
+                self.store.current_gateway,
+                tuple(
+                    (
+                        route.id,
+                        route.net,
+                        route.gateway,
+                        route.note,
+                        bool(route.enabled),
+                        tuple(route.resolved or ()),
+                        self.store.hits.get(route.id, 0),
+                        len(route.targets),
+                    )
+                    for route in self.store.config.routes
+                ),
+            )
+            if signature != self._route_signature:
+                self._route_signature = signature
+                for row in self._route_rows:
+                    self._routes_group.remove(row)
+                self._route_rows = []
+                if not self.store.config.routes:
+                    empty = Adw.ActionRow()
+                    empty.set_title("No routes yet")
+                    empty.set_subtitle("Click + to add a network, domain or country.")
+                    empty.set_sensitive(False)
+                    self._routes_group.add(empty)
+                    self._route_rows.append(empty)
+                else:
+                    for index, route in enumerate(self.store.config.routes):
+                        self._route_rows.append(self._route_row(index, route))
 
             gateway = self.store.current_gateway
             self._gateway_entry.set_placeholder_text(
@@ -178,7 +200,7 @@ class RoutesView(Gtk.Box):
             partial.set_tooltip_text("Apply the missing ranges")
             partial.connect(
                 "clicked",
-                lambda _b, r=route: GLib.idle_add(lambda: self.store.set(r, True)),
+                lambda _b, r=route: GLib.idle_add(lambda: (self.store.set(r, True), False)[1]),
             )
             suffix.append(partial)
         copy = button(
@@ -198,6 +220,7 @@ class RoutesView(Gtk.Box):
         suffix.append(edit)
         switch = Gtk.Switch()
         switch.set_active(self.store.active.get(route.id, False))
+        switch.set_sensitive(not self.store.busy)
         switch.set_valign(Gtk.Align.CENTER)
         switch.connect("state-set", self._on_route_switch, route)
         suffix.append(switch)
@@ -208,7 +231,7 @@ class RoutesView(Gtk.Box):
     # -- actions ----------------------------------------------------------
     def _on_route_switch(self, _switch: Gtk.Switch, state: bool, route: Route) -> bool:
         if not self._updating:
-            GLib.idle_add(lambda: self.store.set(route, state))
+            GLib.idle_add(lambda: (self.store.set(route, state), False)[1])
         return False
 
     def _on_all_switch(self, _switch: Gtk.Switch, state: bool) -> bool:
@@ -281,7 +304,7 @@ class RoutesView(Gtk.Box):
     # -- lifecycle --------------------------------------------------------
     def on_show(self) -> None:
         self.store.refresh()
-        self._schedule_render()
+        self._schedule_render(force=True)
 
     def on_hide(self) -> None:
         pass

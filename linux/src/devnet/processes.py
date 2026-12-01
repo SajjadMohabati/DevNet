@@ -89,6 +89,8 @@ class DevProcess:
     def has_project(self) -> bool:
         if not self.cwd or self.cwd == "/":
             return False
+        if self.cwd == str(Path.home()):
+            return False
         if "/.app/Contents" in self.cwd or self.cwd.startswith(SYSTEM_PREFIXES):
             return False
         return Path(self.cwd).is_dir()
@@ -208,38 +210,24 @@ def _listener_ports() -> Dict[int, Tuple[str, List[int]]]:
     return found
 
 
-def _user_units() -> Dict[int, str]:
-    """MainPID -> systemd user unit for running services."""
-    if not which("systemctl"):
-        return {}
-    result = run(
-        ["systemctl", "--user", "list-units", "--type=service", "--state=running",
-         "--no-legend", "--plain", "--no-pager"],
-        timeout=8,
-    )
-    if result.returncode != 0:
-        return {}
-    units = []
-    for line in result.stdout.splitlines():
-        fields = line.split()
-        if not fields:
+def _unit_from_cgroup(pid: int) -> Optional[str]:
+    """Read a systemd user service name straight from /proc/<pid>/cgroup (zero subprocesses)."""
+    text = _read(f"/proc/{pid}/cgroup")
+    for line in text.splitlines():
+        # Format: 0::/user.slice/user-1000.slice/user@1000.service/app.slice/foo.service
+        if "user@" not in line or ".service" not in line:
             continue
-        unit = fields[0].lstrip("●").strip()
-        if unit.endswith(".service"):
-            units.append(unit)
-    mapping: Dict[int, str] = {}
-    for unit in units[:80]:
-        shown = run(["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"], timeout=3).stdout.strip()
-        if shown.isdigit() and int(shown) > 0:
-            mapping[int(shown)] = unit
-    return mapping
+        path = line.split(":", 2)[-1].strip()
+        parts = [part for part in path.split("/") if part]
+        if parts and parts[-1].endswith(".service") and not parts[-1].startswith("user@"):
+            return parts[-1]
+    return None
 
 
 def scan(show_all: bool) -> List[DevProcess]:
     listeners = _listener_ports()
     if not listeners:
         return []
-    units = _user_units()
     own_pid = os.getpid()
     items: List[DevProcess] = []
     for pid, (name, ports) in listeners.items():
@@ -251,7 +239,7 @@ def scan(show_all: bool) -> List[DevProcess]:
             ports=sorted(ports),
             cwd=_cwd(pid),
             command=_command(pid),
-            unit=units.get(pid),
+            unit=_unit_from_cgroup(pid),
         )
         if show_all or process.has_project or process.unit:
             items.append(process)
@@ -333,8 +321,14 @@ _EDITOR_CANDIDATES: Sequence[Editor] = (
 )
 
 
+_EDITORS_CACHE: Optional[List[Editor]] = None
+
+
 def editors() -> List[Editor]:
-    return [editor for editor in _EDITOR_CANDIDATES if which(editor.command)]
+    global _EDITORS_CACHE
+    if _EDITORS_CACHE is None:
+        _EDITORS_CACHE = [editor for editor in _EDITOR_CANDIDATES if which(editor.command)]
+    return list(_EDITORS_CACHE)
 
 
 def open_in(editor: Editor, folder: str) -> bool:

@@ -145,14 +145,15 @@ class RouteStore:
         self.error: Optional[str] = None
         self.pending = 0
         self.hits: Dict[str, int] = {}
-        lan = lan_route()
-        self.lan_gateway = lan.gateway
-        self.lan_device = lan.device
-        self.lan_ip = lan.local_ip
+        self.lan_gateway = ""
+        self.lan_device = ""
+        self.lan_ip = ""
         self._listeners: List[Callable[[], None]] = []
         self._queue: "queue.Queue[tuple]" = queue.Queue()
         self._worker: Optional[threading.Thread] = None
         self._updating_gateway = False
+        self._closed = False
+        self._gateway_source: Optional[int] = None
 
         if self.config.routes and all(route.enabled is None for route in self.config.routes):
             # Upgrade from a config created before on/off state existed.
@@ -166,9 +167,39 @@ class RouteStore:
 
         if autostart:
             self._ensure_worker()
-            self.reconcile()
+            self._updating_gateway = True
+            background(self._init_gateway_worker)
             if GLib is not None:
-                GLib.timeout_add_seconds(10, self._gateway_tick)
+                self._gateway_source = GLib.timeout_add_seconds(10, self._gateway_tick)
+        else:
+            lan = lan_route()
+            self.lan_gateway = lan.gateway
+            self.lan_device = lan.device
+            self.lan_ip = lan.local_ip
+
+    def _init_gateway_worker(self) -> None:
+        lan = lan_route()
+        on_main(lambda: self._init_gateway_ready(lan))
+
+    def _init_gateway_ready(self, lan) -> None:
+        self._updating_gateway = False
+        if self._closed:
+            return
+        self.lan_gateway = lan.gateway
+        self.lan_device = lan.device
+        self.lan_ip = lan.local_ip
+        self.notify()
+        self.reconcile()
+
+    def close(self) -> None:
+        self._closed = True
+        if self._gateway_source is not None and GLib is not None:
+            try:
+                GLib.source_remove(self._gateway_source)
+            except Exception:
+                pass
+            self._gateway_source = None
+        self._listeners.clear()
 
     # ------------------------------------------------------------------ events
 
@@ -385,18 +416,72 @@ class RouteStore:
         index = next((i for i, item in enumerate(self.config.routes) if item.id == route.id), None)
         if index is None:
             return
-        stale = self._resolve(index) if enabled else []
-        self.config.routes[index].enabled = enabled
+        target_route = self.config.routes[index]
+        target_route.enabled = enabled
         self.save()
+        self.notify()
+        if enabled and target_route.is_domain:
+            route_id = target_route.id
+            host = target_route.net
+            self.pending += 1
+            self.notify()
+
+            def work() -> None:
+                addresses = resolve_ipv4(host)
+                on_main(lambda: self._finish_resolve_one(route_id, host, addresses))
+
+            background(work)
+            return
+        self.reconcile()
+
+    def _finish_resolve_one(self, route_id: str, host: str, addresses: List[str]) -> None:
+        self.pending = max(0, self.pending - 1)
+        stale: List[str] = []
+        route = next((item for item in self.config.routes if item.id == route_id), None)
+        if route is not None:
+            if not addresses:
+                self.error = f"Couldn’t resolve {host}."
+            else:
+                old_targets = set(route.targets)
+                route.resolved = addresses
+                stale = sorted(old_targets.difference(route.targets))
+                self.save()
         self.notify()
         self.reconcile(also_remove=stale)
 
     def set_all(self, enabled: bool) -> None:
+        domains: List[tuple[str, str]] = []
+        for route in self.config.routes:
+            route.enabled = enabled
+            if enabled and route.is_domain:
+                domains.append((route.id, route.net))
+        self.save()
+        self.notify()
+        if domains:
+            self.pending += 1
+            self.notify()
+
+            def work() -> None:
+                resolved = [(rid, host, resolve_ipv4(host)) for rid, host in domains]
+                on_main(lambda: self._finish_resolve_many(resolved))
+
+            background(work)
+            return
+        self.reconcile()
+
+    def _finish_resolve_many(self, resolved: List[tuple[str, str, List[str]]]) -> None:
+        self.pending = max(0, self.pending - 1)
         stale: List[str] = []
-        for index in range(len(self.config.routes)):
-            if enabled:
-                stale += self._resolve(index)
-            self.config.routes[index].enabled = enabled
+        for route_id, host, addresses in resolved:
+            route = next((item for item in self.config.routes if item.id == route_id), None)
+            if route is None:
+                continue
+            if not addresses:
+                self.error = f"Couldn’t resolve {host}."
+            else:
+                old_targets = set(route.targets)
+                route.resolved = addresses
+                stale.extend(sorted(old_targets.difference(route.targets)))
         self.save()
         self.notify()
         self.reconcile(also_remove=stale)

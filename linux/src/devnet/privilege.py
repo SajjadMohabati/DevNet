@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 
 HELPER = Path("/usr/libexec/devnet/devnet-helper")
 POLKIT_RULE = Path("/etc/polkit-1/rules.d/50-devnet.rules")
+PASSWORDLESS_STATE = Path("/var/lib/devnet/passwordless.json")
 MAX_REQUEST = 4_000_000
 
 
@@ -39,13 +40,31 @@ def helper_installed() -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
+def _passwordless_from_state(user: str) -> bool:
+    """Fallback when /etc/polkit-1/rules.d is root:polkitd 0750 (Ubuntu/Debian)."""
+    try:
+        data = json.loads(PASSWORDLESS_STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get("helper") != str(HELPER):
+        return False
+    saved_user = str(data.get("user") or "")
+    if not saved_user:
+        return False
+    return not user or saved_user == user
+
+
 def passwordless() -> bool:
     """True when the installed polkit rule grants *this* user the helper."""
+    user = os.environ.get("USER") or ""
     try:
         text = POLKIT_RULE.read_text(encoding="utf-8")
+    except PermissionError:
+        return _passwordless_from_state(user)
     except OSError:
         return False
-    user = os.environ.get("USER") or ""
     if "org.freedesktop.policykit.exec" not in text or str(HELPER) not in text:
         return False
     if "org.devnet.helper" not in text and "DevNet" not in text:
@@ -163,3 +182,7 @@ def enable_passwordless() -> str:
 
 def disable_passwordless() -> str:
     return run_helper("remove-passwordless", {})
+
+
+def install_update(package_path: str) -> str:
+    return run_helper("install-update", {"path": str(package_path)}, timeout=180)

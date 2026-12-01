@@ -24,6 +24,7 @@ from .storage import Settings  # noqa: E402
 from .tray import TrayIcon  # noqa: E402
 from .ui.main_window import MainWindow  # noqa: E402
 from .ui.panel import PanelWindow  # noqa: E402
+from .updater import ReleaseInfo, UpdateStore  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ class DevNetApplication(Adw.Application):
         self.dns: Optional[DNSStore] = None
         self.net: Optional[NetStore] = None
         self.speed: Optional[SpeedStore] = None
+        self.updater: Optional[UpdateStore] = None
         self.tray: Optional[TrayIcon] = None
         self.tray_available = False
         self._window: Optional[MainWindow] = None
@@ -57,12 +59,21 @@ class DevNetApplication(Adw.Application):
         self._load_css()
         self._load_icons()
 
+        open_action = Gio.SimpleAction.new("open-window", None)
+        open_action.connect("activate", lambda _a, _p: self.show_window(None))
+        self.add_action(open_action)
+
         self.settings = Settings()
         self.routes = RouteStore()
         self.procs = ProcStore(self.settings)
         self.dns = DNSStore(self.settings)
         self.net = NetStore()
         self.speed = SpeedStore(self.settings)
+        self.updater = UpdateStore(
+            self.settings,
+            on_notify=self._notify_update,
+            on_restart=self._restart_for_update,
+        )
 
         self._start_tray()
         self._register_shortcut()
@@ -106,6 +117,8 @@ class DevNetApplication(Adw.Application):
             on_route=self._tray_route,
             on_dns=self._tray_dns,
             on_speed=self._tray_speed,
+            on_check_updates=self._tray_check_updates,
+            on_install_update=self._tray_install_update,
             menu_state=self._menu_state,
         )
         self.tray = tray
@@ -118,17 +131,25 @@ class DevNetApplication(Adw.Application):
         accelerator = str(self.settings.get("shortcut", DEFAULT_ACCELERATOR) or "")
         if not accelerator:
             return
-        error = ShortcutManager().register(accelerator, launch_command())
-        if error:
-            log.info("global shortcut unavailable: %s", error)
+        from .shell import background
+
+        cmd = launch_command()
+
+        def work() -> None:
+            error = ShortcutManager().register(accelerator, cmd)
+            if error:
+                log.info("global shortcut unavailable: %s", error)
+
+        background(work)
 
     def _watch_stores(self) -> None:
-        assert self.routes and self.speed and self.net and self.dns and self.procs
+        assert self.routes and self.speed and self.net and self.dns and self.procs and self.updater
         callbacks = [
             self.routes.subscribe(self._tray_refresh),
             self.speed.subscribe(self._tray_refresh),
             self.dns.subscribe(self._tray_refresh),
             self.net.subscribe(self._tray_refresh),
+            self.updater.subscribe(self._tray_refresh),
         ]
         self._tray_subscriptions = callbacks
 
@@ -144,11 +165,17 @@ class DevNetApplication(Adw.Application):
         if self.routes is not None:
             self.tray.set_active(self.routes.active_count > 0)
         # Stores notify often (speed/network ticks); only tell the panel host to re-read the
-        # menu when something it shows actually changed.
-        state = repr(self._menu_state())
-        if state == getattr(self, "_last_menu_state", None):
+        # menu when structural state actually changed. Live speed/ping is read on demand when
+        # the user opens the tray menu (AboutToShow -> GetLayout).
+        state = self._menu_state()
+        structural = {
+            k: v for k, v in state.items()
+            if k not in ("speed_down", "speed_up", "ping", "live_host")
+        }
+        key = repr(structural)
+        if key == getattr(self, "_last_menu_state", None):
             return
-        self._last_menu_state = state
+        self._last_menu_state = key
         self.tray.refresh_menu()
 
     def _menu_state(self) -> dict:
@@ -177,6 +204,7 @@ class DevNetApplication(Adw.Application):
             "speed_up": format_speed(self.speed.activity_up, self.speed.use_bytes),
             "ping": self.speed.live_ping,
             "live_host": self.speed.live_host_name,
+            "update_version": self.updater.latest.version if (self.updater and self.updater.available and self.updater.latest) else "",
         }
 
     def _tray_routes(self, enabled: bool) -> None:
@@ -200,6 +228,40 @@ class DevNetApplication(Adw.Application):
     def _tray_speed(self) -> None:
         if self.speed is not None:
             self.speed.start()
+
+    def _tray_check_updates(self) -> None:
+        if self.updater is not None:
+            self.updater.check(manual=True)
+        self.show_window(None)
+
+    def _tray_install_update(self) -> None:
+        if self.updater is not None:
+            self.show_window(None)
+            self.updater.install()
+
+    def _notify_update(self, release: ReleaseInfo) -> None:
+        try:
+            notification = Gio.Notification.new(f"DevNet {release.version} Available")
+            notification.set_body(
+                f"A new version of DevNet ({release.version}) is ready to install."
+            )
+            notification.set_default_action("app.open-window")
+            self.send_notification("devnet-update", notification)
+        except Exception:
+            log.debug("could not send desktop update notification", exc_info=True)
+
+    def _restart_for_update(self) -> None:
+        import shutil
+        import sys
+        from .shell import popen_detached
+
+        executable = shutil.which("devnet")
+        if executable:
+            cmd = ["/bin/sh", "-c", f"sleep 0.6 && exec '{executable}' --window"]
+        else:
+            cmd = ["/bin/sh", "-c", f"sleep 0.6 && exec '{sys.executable}' -m devnet --window"]
+        popen_detached(cmd)
+        self.quit()
 
     # ------------------------------------------------------------------- modes
     def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
@@ -253,20 +315,18 @@ class DevNetApplication(Adw.Application):
     # ------------------------------------------------------------------- views
     def _ensure_window(self) -> MainWindow:
         if self._window is None:
-            assert self.settings and self.routes and self.procs and self.dns and self.net and self.speed
+            assert self.settings and self.routes and self.procs and self.dns and self.net and self.speed and self.updater
             self._window = MainWindow(
-                self, self.settings, self.routes, self.procs, self.dns, self.net, self.speed
+                self, self.settings, self.routes, self.procs, self.dns, self.net, self.speed, self.updater
             )
         return self._window
 
     def _ensure_panel(self) -> PanelWindow:
         if self._panel is None:
-            assert self.settings and self.routes and self.procs and self.dns and self.net and self.speed
+            assert self.settings and self.routes and self.procs and self.dns and self.net and self.speed and self.updater
             self._panel = PanelWindow(
-                self, self.settings, self.routes, self.procs, self.dns, self.net, self.speed
+                self, self.settings, self.routes, self.procs, self.dns, self.net, self.speed, self.updater
             )
-        if self._window is not None and self._window.get_visible():
-            self._panel.set_transient_for(self._window)
         return self._panel
 
     # ----------------------------------------------------------------- shutdown
@@ -295,6 +355,15 @@ class DevNetApplication(Adw.Application):
         if self.net is not None:
             self.net.close()
             self.net = None
+        if self.dns is not None:
+            self.dns.close()
+            self.dns = None
+        if self.routes is not None:
+            self.routes.close()
+            self.routes = None
+        if self.updater is not None:
+            self.updater.close()
+            self.updater = None
         Adw.Application.do_shutdown(self)
 
 

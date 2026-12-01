@@ -174,6 +174,8 @@ class TrayIcon:
         on_dns: Callable[[List[str]], None],
         on_speed: Callable[[], None],
         menu_state: Callable[[], dict],
+        on_check_updates: Optional[Callable[[], None]] = None,
+        on_install_update: Optional[Callable[[], None]] = None,
     ) -> None:
         self.on_activate = on_activate
         self.on_open = on_open
@@ -182,6 +184,8 @@ class TrayIcon:
         self.on_route = on_route
         self.on_dns = on_dns
         self.on_speed = on_speed
+        self.on_check_updates = on_check_updates
+        self.on_install_update = on_install_update
         self.menu_state = menu_state
 
         self.connection: Optional[Gio.DBusConnection] = None
@@ -190,7 +194,7 @@ class TrayIcon:
         self._registered = False
         self._retry_source: Optional[int] = None
         self._retries = 0
-        self._icon_name = "network-wired-symbolic"
+        self._icon_name = "devnet-tray-symbolic"
         self._revision = 1
         self._root = MenuItem(0, kind="submenu")
         self._items: Dict[int, MenuItem] = {}
@@ -267,7 +271,7 @@ class TrayIcon:
 
     # -- state ------------------------------------------------------------
     def set_active(self, active: bool) -> None:
-        icon = "network-vpn-symbolic" if active else "network-wired-symbolic"
+        icon = "devnet-tray-active-symbolic" if active else "devnet-tray-symbolic"
         if icon == self._icon_name:
             return
         self._icon_name = icon
@@ -289,7 +293,7 @@ class TrayIcon:
         self._retries = 0
         self._register_with_watcher()
 
-    def _watcher_changed(self, _conn, _sender, _path, _iface, _signal, params, _data) -> None:
+    def _watcher_changed(self, _conn, _sender, _path, _iface, _signal, params, _data=None) -> None:
         try:
             _name, _old, new = params.unpack()
         except (ValueError, TypeError):
@@ -377,7 +381,7 @@ class TrayIcon:
             return GLib.Variant("s", self._icon_name)
         if name == "IconThemePath":
             from pathlib import Path
-            res = str(Path(__file__).resolve().parent / "resources")
+            res = str(Path(__file__).resolve().parent / "resources" / "hicolor" / "scalable" / "actions")
             return GLib.Variant("s", res)
         if name == "ItemIsMenu":
             return GLib.Variant("b", False)
@@ -396,11 +400,13 @@ class TrayIcon:
         state = self.menu_state() if self.menu_state else {}
         root = MenuItem(0, kind="submenu")
 
-        # 1. Live status
+        # 1. Live status & Quick Panel
         vpn_on = state.get("vpn", False)
         vpn_count = state.get("vpn_count", 0)
         status_text = f"{vpn_count} VPNs on" if vpn_count > 1 else ("VPN on" if vpn_on else "No VPN")
         root.children.append(MenuItem(1, f"DevNet  •  {status_text}", enabled=False))
+        root.children.append(MenuItem(71, "Open Quick Panel", action=self.on_activate))
+        root.children.append(MenuItem(70, "Open DevNet Window", action=self.on_open))
         root.children.append(MenuItem(2, kind="separator"))
 
         # 2. IP Addresses (click to copy)
@@ -486,10 +492,14 @@ class TrayIcon:
         root.children.append(dns_item)
 
         # 6. Actions
+        update_version = state.get("update_version", "")
+        if update_version and self.on_install_update is not None:
+            root.children.append(
+                MenuItem(59, f"Update to v{update_version}…", action=self.on_install_update)
+            )
         root.children.append(MenuItem(60, "Run Speed Test", action=self.on_speed))
-        root.children.append(MenuItem(61, kind="separator"))
-        root.children.append(MenuItem(70, "Open DevNet", action=self.on_open))
-        root.children.append(MenuItem(71, "Toggle Panel", action=self.on_activate))
+        if self.on_check_updates is not None:
+            root.children.append(MenuItem(62, "Check for Updates", action=self.on_check_updates))
         root.children.append(MenuItem(72, kind="separator"))
         root.children.append(MenuItem(80, "Quit DevNet", action=self.on_quit))
         return root
@@ -589,7 +599,7 @@ class TrayIcon:
                     nested = self._layout(child, depth - 1 if depth > 0 else -1)
                 else:
                     nested = (child.id, child.properties(), [])
-                children.append(GLib.Variant("v", GLib.Variant("(ia{sv}av)", nested)))
+                children.append(GLib.Variant("(ia{sv}av)", nested))
         return (item.id, item.properties(), children)
 
     @staticmethod

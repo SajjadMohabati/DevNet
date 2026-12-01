@@ -238,7 +238,9 @@ struct ProjectsView: View {
             }
         }
         .onAppear { s.refresh() }
-        .onReceive(timer) { _ in s.refresh() }
+        .onReceive(timer) { _ in
+            if MainWindowController.shared.isVisible { s.refresh() }
+        }
     }
 
     func ports(_ ports: [Int]) -> some View {

@@ -148,12 +148,13 @@ enum Shared {
     static let dns = DNSStore()
     static let net = NetStore()
     static let speed = SpeedStore()
+    static let updater = UpdateStore()
 }
 
 extension View {
     func sharedStores() -> some View {
         environmentObject(Shared.routes).environmentObject(Shared.procs).environmentObject(Shared.dns)
-            .environmentObject(Shared.net).environmentObject(Shared.speed)
+            .environmentObject(Shared.net).environmentObject(Shared.speed).environmentObject(Shared.updater)
     }
 }
 
@@ -163,6 +164,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var host: NSHostingController<AnyView>?
 
+    var isVisible: Bool { window?.isVisible == true }
     var isFrontmost: Bool { window?.isVisible == true && window?.isKeyWindow == true && NSApp.isActive }
 
     func toggle() { isFrontmost ? window?.performClose(nil) : show() }
@@ -319,6 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         HotKey.shared.install { PanelController.shared.toggle() }
         HotKey.shared.register(Shortcut.saved)
+        Shared.updater.startSchedule()
         if CommandLine.arguments.contains("--window") { MainWindowController.shared.show() }
         if CommandLine.arguments.contains("--panel") { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { PanelController.shared.toggle() } }
     }
